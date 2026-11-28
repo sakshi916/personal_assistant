@@ -1,6 +1,98 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Submit-aware NSTextView subclass
+
+/// Subclasses NSTextView to intercept Enter / Shift+Enter / Tab
+/// so the key handling lives *inside* the first responder.
+private final class SubmitTextView: NSTextView {
+    var onSubmit: (String) -> Void = { _ in }
+    var onTab: () -> Void = {}
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76: // Return, keypad Enter
+            if event.modifierFlags.contains(.shift) {
+                // Shift+Enter → insert a newline (default behaviour)
+                super.keyDown(with: event)
+            } else {
+                // Plain Enter → submit
+                onSubmit(string)
+            }
+        case 48: // Tab
+            onTab()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+}
+
+// MARK: - Padded Text Editor (NSTextView with internal padding, font & cursor control)
+
+private final class PaddedTextEditorCoordinator: NSObject, NSTextViewDelegate {
+    @Binding var text: String
+
+    init(text: Binding<String>) {
+        _text = text
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard let textView = notification.object as? NSTextView else { return }
+        text = textView.string
+    }
+}
+
+private struct PaddedTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var font: NSFont = .systemFont(ofSize: 14)
+    var inset: CGFloat = 10
+    var onSubmit: (String) -> Void = { _ in }
+    var onTab: () -> Void = {}
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let textView = SubmitTextView()
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.font = font
+        textView.textContainerInset = NSSize(width: inset, height: inset)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.string = text
+        textView.insertionPointColor = .labelColor
+        textView.onSubmit = onSubmit
+        textView.onTab = onTab
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? SubmitTextView else { return }
+        if textView.string != text {
+            textView.string = text
+        }
+        textView.font = font
+        textView.textContainerInset = NSSize(width: inset, height: inset)
+        textView.onSubmit = onSubmit
+        textView.onTab = onTab
+    }
+
+    func makeCoordinator() -> PaddedTextEditorCoordinator {
+        PaddedTextEditorCoordinator(text: $text)
+    }
+}
+
+// MARK: - App Delegate
+
 final class AssistantAppDelegate: NSObject, NSApplicationDelegate {
     var stopAssistant: (() -> Void)?
 
@@ -8,6 +100,8 @@ final class AssistantAppDelegate: NSObject, NSApplicationDelegate {
         stopAssistant?()
     }
 }
+
+// MARK: - App Entry Point
 
 @main
 struct PersonalAssistantApp: App {
@@ -29,6 +123,8 @@ struct PersonalAssistantApp: App {
         .menuBarExtraStyle(.window)
     }
 }
+
+// MARK: - Chat Window
 
 struct ChatWindow: View {
     @ObservedObject var model: AssistantModel
@@ -125,14 +221,32 @@ struct ChatWindow: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message your assistant…", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .focused($inputFocused)
-                .onSubmit(send)
-                .padding(10)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-            Button(action: send) {
+            ZStack(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text("Message your assistant…")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 14))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                }
+                PaddedTextEditor(
+                    text: $draft,
+                    font: .systemFont(ofSize: 14),
+                    inset: 10,
+                    onSubmit: send,
+                    onTab: { draft += "    " }
+                )
+                .frame(minHeight: 44, maxHeight: 150)
+                .background(Color.primary.opacity(0.06),
+                           in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+            }
+            Button {
+                send(draft)
+            } label: {
                 Image(systemName: "arrow.up")
                     .font(.headline)
                     .frame(width: 34, height: 34)
@@ -175,11 +289,10 @@ struct ChatWindow: View {
         )
     }
 
-    private func send() {
-        let text = draft
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    private func send(_ input: String) {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, model.isReady, !model.isThinking else { return }
         draft = ""
-        inputFocused = false
         Task { await model.send(text) }
     }
 }
