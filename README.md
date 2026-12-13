@@ -78,13 +78,25 @@ network URLs, and URLs reported as unsafe are blocked. Safari opening uses
 `osascript` and may require macOS permission to control Safari. YouTube
 recommendations use metadata, not transcript or spoken-content verification.
 
+### MCP server integration
+
+The assistant can connect to external MCP servers defined in
+[mcp_servers.json](mcp_servers.json). Each entry specifies a transport
+(`stdio`), a command/args to spawn the server, and optional environment
+variables (e.g. `GITHUB_TOKEN`). On first tool call the client lazily
+spawns the server subprocess, performs the MCP handshake, and caches the
+connection. Servers are terminated when the harness exits.
+
+Currently configured: **opencollab-mcp** — provides GitHub repository
+collaboration tools (issues, PRs, code search) via stdio.
+
 Memory tools are available in every assistant turn. At the start of each typed
 or voice session, `memory/personSummary.txt` is included in the system prompt;
 other indexed memories can be retrieved on demand. Individual files and
 folders can be deleted with explicit confirmation; deletions are confined to
 the memory folder and remove matching memory-index entries. The memory root
 and its reserved root files cannot be deleted. See
-[memory/README.md](memory/README.md) for details.
+[memory/README.md](memory/README.md) for details. Set PERSONAL_ASSISTANT_DATA_DIR to provide your own memory folder path.
 
 The assistant interprets relative dates and times using the server's configured
 local timezone. Calendar default dates and memory/audit timestamps use that

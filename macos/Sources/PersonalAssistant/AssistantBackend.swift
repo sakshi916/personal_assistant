@@ -59,10 +59,15 @@ final class AssistantBackend {
             return
         }
 
+        // Allow the user to point the data/memory directory at an external
+        // location (e.g. the in-project `memory/` folder) by setting
+        // PERSONAL_ASSISTANT_DATA_DIR in the launch environment. When unset,
+        // fall back to the app's own Application Support directory.
+        let dataDirectory = environment["PERSONAL_ASSISTANT_DATA_DIR"] ?? appSupport.path
         let helperEnvironment = environment.merging(
             [
                 "PERSONAL_ASSISTANT_API_SOCKET": socketURL.path,
-                "PERSONAL_ASSISTANT_DATA_DIR": appSupport.path,
+                "PERSONAL_ASSISTANT_DATA_DIR": dataDirectory,
                 "PERSONAL_ASSISTANT_LOG_DIR": logDirectory.path
             ],
             uniquingKeysWith: { _, new in new }

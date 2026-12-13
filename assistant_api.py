@@ -119,10 +119,6 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             self._send_json(200, {"status": "shutting_down"})
             return
-        if self.path == "/shutdown":
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-            self._send_json(200, {"status": "shutting_down"})
-            return
 
         prefix = "/sessions/"
         suffix = "/messages"

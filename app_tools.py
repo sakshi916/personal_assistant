@@ -44,6 +44,28 @@ for _application in _catalog_data["applications"]:
     ):
         raise ValueError("app_registry.json contains an invalid or duplicate application")
     _toolset = importlib.import_module(_module_name)
+
+    # Dynamic multi-toolset discovery: if the module defines discover_all(),
+    # it returns one toolset dict per MCP server. Each becomes its own app.
+    if hasattr(_toolset, "discover_all") and callable(_toolset.discover_all):
+        for ts in _toolset.discover_all():
+            ts_id = ts["id"]
+            ts_name = ts["name"]
+            ts_purpose = ts["purpose"]
+            ts_tools = ts["tools"]
+            ts_dispatch = ts["dispatch"]
+            if ts_id in APP_TOOLSETS:
+                continue
+            APP_TOOLSETS[ts_id] = type(
+                "MCPToolset",
+                (),
+                {"TOOLS": ts_tools, "HANDLERS": {}, "dispatch": ts_dispatch},
+            )
+            APP_CATALOG.append(
+                {"id": ts_id, "name": ts_name.strip(), "purpose": ts_purpose.strip()}
+            )
+        continue
+
     if (
         not isinstance(getattr(_toolset, "TOOLS", None), list)
         or not isinstance(getattr(_toolset, "HANDLERS", None), dict)
@@ -52,6 +74,10 @@ for _application in _catalog_data["applications"]:
         raise ValueError(
             f"application {_app_id!r} tool module must define TOOLS, HANDLERS, and dispatch"
         )
+    # Dynamic tool discovery (§5.1): if the module defines discover(),
+    # call it to populate TOOLS from the server instead of a static list.
+    if hasattr(_toolset, "discover") and callable(_toolset.discover):
+        _toolset.TOOLS = _toolset.discover()
     APP_TOOLSETS[_app_id] = _toolset
     APP_CATALOG.append(
         {"id": _app_id, "name": _app_name.strip(), "purpose": _app_purpose.strip()}

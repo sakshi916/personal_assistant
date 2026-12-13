@@ -24,6 +24,12 @@
       "name": "Browser",
       "purpose": "Search the live web and YouTube, compare and read public pages, check URL reputation, and open selected links in Safari without downloading files.",
       "tool_module": "apps.browser_tools"
+    },
+    {
+      "id": "mcp",
+      "name": "MCP Servers",
+      "purpose": "Dynamic toolsets discovered from mcp_servers.json. Each server becomes its own selectable app.",
+      "tool_module": "apps.mcp_adapter"
     }
   ]
 }

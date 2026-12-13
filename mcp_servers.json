@@ -1,0 +1,17 @@
+{
+  "opencollab": {
+    "description": "GitHub profile analysis, project impact estimation, repo health checks, and finding open issues for resume and career advice.",
+    "transport": "stdio",
+    "command": "/Users/sakshilunawat/opensource/collab scoute/Opencollab-mcp/.venv/bin/python",
+    "args": ["-m", "opencollab_mcp"],
+    "env": {
+      "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+    },
+    "tool_filter": [
+      "opencollab_match_me",
+      "opencollab_impact_estimator",
+      "opencollab_repo_health",
+      "opencollab_find_issues"
+    ]
+  }
+}

@@ -114,10 +114,6 @@ def _run_assistant_turn(
         tool_calls = message.get("tool_calls")
         if not tool_calls:
             answer = message.get("content") or ""
-            if isinstance(answer, str):
-                tldr = _extract_tldr(answer)
-                if tldr is not None:
-                    message["content"] = tldr
             history.append(message)
             # Play a single system beep
             sys.stdout.write('\a')
