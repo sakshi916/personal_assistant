@@ -1,114 +1,221 @@
-AI Powered Personal assistant for Sakshi in MacOS.
+# Assistant
 
-## macOS app
+A local, AI-powered personal assistant for macOS. A native SwiftUI app talks to a
+small Python daemon over a loopback HTTP connection; the daemon runs the same
+assistant "brain" that the terminal CLI uses. All model inference runs locally
+through Ollama — nothing is sent to a cloud API.
 
-The native SwiftUI app provides a Finder/Applications-launchable chat window
-and a voice popup in the menu bar. Assistant replies are rendered as formatted
-Markdown, including paragraphs, lists, tables, and fenced code blocks, rather
-than raw Markdown markers. Remote Markdown images are not loaded. Click the
-menu bar waveform to open voice mode, then click **Start speaking** and click
-**Finish speaking** when done. Voice transcription uses WhisperKit on-device.
-The first voice turn downloads the multilingual base model into
-`~/Library/Application Support/PersonalAssistant/WhisperKit`; an internet
-connection is needed for this one-time download. Afterward, transcription runs
-locally and requires microphone permission only—Siri, Dictation, and macOS
-Speech Recognition are not used.
+## Architecture
 
-### Build and install
+Three independent processes, decoupled by a loopback HTTP bridge:
 
-For a one-time local build, run these commands from the repository checkout:
-
-```sh
-uv sync --group packaging
-./macos/build_app.sh
-open "dist/Personal Assistant.dmg"
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  Assistant.app  (SwiftUI, pure UI client)                              │
+│  ┌────────────────────────────┐   ┌───────────────────────────────┐  │
+│  │  Chat window               │   │  Voice popup (menu bar)        │  │
+│  │  - Markdown rendering      │   │  - WhisperKit transcription    │  │
+│  │  - New chat button         │   │  - TTS narration               │  │
+│  │  - Disconnected banner     │   │  - Cmd+L to stop narration     │  │
+│  └─────────────┬──────────────┘   └───────────────┬───────────────┘  │
+│                │  URLSession (Bearer token)        │                   │
+│                └──────────────┬─────────────────────┘                 │
+│                               │  HTTP 127.0.0.1:8765                  │
+└───────────────────────────────┼───────────────────────────────────────┘
+                                │
+                                ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  assistant_api.py  (loopback-only HTTP daemon)                        │
+│  /health  /sessions  /sessions/{id}/messages  /shutdown               │
+│  - Bearer-token auth, local-origin only, CORS rejected                 │
+│  - one session per conversation; per-session history + tool context    │
+│  - reads token from ~/.config/personal-assistant/config.json           │
+└───────────────────────────────┬───────────────────────────────────────┘
+                                │  calls run_assistant()
+                                ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  assistant.py  (the "brain" — shared by daemon AND CLI)               │
+│  - Ollama local inference                                             │
+│  - app registry + per-app tools (Notes, Obsidian, Calendar, Browser)  │
+│  - memory (personSummary + indexed retrieval)                          │
+│  - MCP server connections (opencollab-mcp, …)                         │
+│  - local audit logs under logs/                                       │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-In the disk image, drag **Personal Assistant.app** onto **Applications**.
-After installation, launch it from Applications, Spotlight, the Dock, or
-Launchpad; no terminal or repository checkout is needed for normal use. On
-startup it opens the installed Ollama app. Startup does not query Ollama's API,
-inspect available models, or download a model. When you send a chat message,
-the existing assistant backend uses Ollama's local API to generate the reply;
-install/configure Ollama and its model separately before chatting.
+| Process | What it is | Knows about |
+|---|---|---|
+| **App** (`macos/`, `Assistant.app`) | Pure UI client: chat window + menu-bar voice popup. | Only *where* the daemon is and *how to authenticate* (host/port/token). |
+| **Daemon** (`assistant_api.py`) | Loopback-only HTTP server, started with `start`. | The assistant brain — calls `assistant.run_assistant()`. |
+| **CLI** (`assistant.py` / `main.py`) | Interactive terminal. | The same brain, run directly. |
 
-The app bundles its Python assistant backend and seeds personal memory into
-`~/Library/Application Support/PersonalAssistant` on first run. Ongoing memory
-and Obsidian-vault changes remain there across app updates. Backend logs are
-stored in `~/Library/Logs/PersonalAssistant`. The helper communicates with the app over
-a permission-restricted Unix socket rather than opening a local TCP listener,
-so helper IPC does not require local-network permission. Chat turns still use
-Ollama's local API to generate responses. The helper stops when the app quits.
+The daemon and CLI share the same module defaults, so they read/write the **same**
+memory and logs. The app never touches either.
 
-The existing terminal workflow remains available and unchanged with
-`uv run python main.py`.
+## Setup
 
-Current capabilities:
-1. Apple Notes manager - CRUD
-2. Obsidian Markdown vault manager - create, read, exact-passage edit, search,
-   list, show, and confirmed document/folder deletion
+```sh
+# 1. Install Python dependencies
+uv sync
 
-The Obsidian vault is stored locally at `memory/obsidian/personal`. Document
-paths given to the assistant are relative to that vault. Edits replace an exact
-passage that must occur only once, rather than relying on fragile character
-offsets or rewriting the whole document. Folder deletion is recursive and
-requires explicit confirmation; the vault root and hidden configuration are
-protected.
+# 2. Build + install the app
+./macos/build_app.sh
+open "dist/Assistant.dmg"   # drag Assistant.app onto Applications
 
-At the start of a chat session, the assistant sees the app catalog in
-[app_registry.json](app_registry.json) and selects one app. That app's tools
-remain available on follow-up turns until the user switches apps; tools for
-other apps are not exposed at the same time. Requests that clearly require
-multiple apps should be handled separately.
+# 3. Add the start/stop aliases to ~/.zshrc, then `source ~/.zshrc`:
+alias start='/Users/sakshilunawat/personal_assistant/daemon/start.sh'
+alias stop='/Users/sakshilunawat/personal_assistant/daemon/stop.sh'
+chmod +x daemon/start.sh daemon/stop.sh
+```
 
-Calendar event operations use macOS Calendar.app and create events in the
-system-default calendar. Event reminders are native Calendar alerts and
-macOS may ask permission for the assistant process to control Calendar.
-Daily progress logs remain in `memory/daily_progress.json`; date-range
-summaries combine those logs with events read from Calendar.app.
+Install Ollama and a model separately before chatting. The app does not query
+Ollama's API or download a model on startup; the daemon uses Ollama's local API
+to generate a reply when you send a message.
 
-Browser tools use Brave Search for up to five organic web results and the
-YouTube Data API for video metadata-based recommendations. Set
-`BRAVE_SEARCH_API_KEY` and `YOUTUBE_API_KEY` in the assistant process
-environment to enable those searches. Set `GOOGLE_SAFE_BROWSING_API_KEY` to
-check URLs against Google's malware and social-engineering lists; without it,
-page reads and Safari opens clearly report that reputation was not checked.
-Pages are fetched as bounded HTML text only; non-HTML downloads, local/private
-network URLs, and URLs reported as unsafe are blocked. Safari opening uses
-`osascript` and may require macOS permission to control Safari. YouTube
-recommendations use metadata, not transcript or spoken-content verification.
+## Running
 
-### MCP server integration
+The app connects to the **daemon** (`assistant_api.py`), not to `main.py` —
+starting the CLI does **not** make the app connect.
 
-The assistant can connect to external MCP servers defined in
-[mcp_servers.json](mcp_servers.json). Each entry specifies a transport
-(`stdio`), a command/args to spawn the server, and optional environment
-variables (e.g. `GITHUB_TOKEN`). On first tool call the client lazily
-spawns the server subprocess, performs the MCP handshake, and caches the
-connection. Servers are terminated when the harness exits.
+```sh
+start          # writes config.json if missing, launches the daemon in the background, prints its PID
+# then launch Assistant.app from Applications / Spotlight / the Dock
+stop           # kills the daemon and any stray assistant_api.py process
+stop && start  # restart (e.g. after editing code or a token mismatch)
+```
 
-Currently configured: **opencollab-mcp** — provides GitHub repository
-collaboration tools (issues, PRs, code search) via stdio.
+The daemon is a plain background process — **not** a login item, so it does not
+auto-start on Mac login. Logs go to `~/Library/Logs/PersonalAssistant/daemon.log`.
+`start` writes `~/.config/personal-assistant/config.json` (host/port/token, mode
+0600) if missing; the daemon reads its token from that same file, so a restart
+always picks up the token the app uses.
 
-Memory tools are available in every assistant turn. At the start of each typed
-or voice session, `memory/personSummary.txt` is included in the system prompt;
-other indexed memories can be retrieved on demand. Individual files and
-folders can be deleted with explicit confirmation; deletions are confined to
-the memory folder and remove matching memory-index entries. The memory root
-and its reserved root files cannot be deleted. See
-[memory/README.md](memory/README.md) for details. Set PERSONAL_ASSISTANT_DATA_DIR to provide your own memory folder path.
+## The app
 
-The assistant interprets relative dates and times using the server's configured
-local timezone. Calendar default dates and memory/audit timestamps use that
-same timezone; stored timestamps include their UTC offset.
+- **Chat window** — replies render as formatted Markdown (paragraphs, lists,
+  tables, fenced code blocks). Remote Markdown images are not loaded.
+- **Voice popup** — click the menu-bar waveform, then **Start speaking** /
+  **Finish speaking**. Transcription uses WhisperKit on-device; the first voice
+  turn downloads the multilingual base model into
+  `~/Library/Application Support/PersonalAssistant/WhisperKit` (one-time, needs
+  internet). Siri, Dictation, and macOS Speech Recognition are not used.
+- **Connection state** — a background health monitor pings `/health` every 5
+  seconds; if the daemon goes down, the composer shows a **Disconnected** banner
+  with a **Reconnect** button.
+- **New chat** — the header button starts a fresh session.
 
-During voice replies, press Command+L to stop narration and continue listening.
-macOS may require Accessibility permission for the terminal or app running the
-assistant to detect the key.
+## The daemon
 
-Memory and app tool calls are audited locally under `logs/`. Each memory/app
-log records tool inputs (with string arguments capped at 100 characters) and
-tool results; user and assistant chat messages are not logged.
-Because tool results and non-text arguments may contain personal data, treat
-these local logs as sensitive. Logs rotate at 10 MiB and retain five backups.
-See [memory/README.md](memory/README.md) for paths and inspection details.
+A loopback-only HTTP server (`assistant_api.py`) bridging the app to the
+assistant brain. All endpoints require `Authorization: Bearer <token>` and a
+local `127.0.0.1`/`localhost` origin; cross-origin requests are rejected.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | Liveness probe (used by the app's health monitor). |
+| `POST` | `/sessions` | Create a session; returns a `session_id`. |
+| `POST` | `/sessions/{id}/messages` | Send a turn; returns the assistant's reply. |
+| `POST` | `/shutdown` | Stop the server. |
+
+Each session holds its own conversation history and tool context.
+
+## The CLI
+
+```sh
+uv run python main.py
+```
+
+Runs the same `run_assistant()` brain as the daemon, interactively.
+
+## Configuration
+
+The app and daemon meet at a shared config file:
+
+```
+~/.config/personal-assistant/config.json   (mode 0600)
+{ "host": "127.0.0.1", "port": 8765, "token": "<64-char secret>" }
+```
+
+- **Written** by `start` (and re-ensured by the daemon on startup).
+- **Read** by the app to discover host/port/token, and by the daemon as the
+  source of truth for the token, so the two can never disagree.
+- The token is generated once (64 chars) and reused across reinstalls.
+
+Optional env overrides (not needed for normal use):
+`PERSONAL_ASSISTANT_API_HOST`, `PERSONAL_ASSISTANT_API_PORT`,
+`PERSONAL_ASSISTANT_API_TOKEN` (override the file — handy for testing/CI).
+
+## Capabilities
+
+At the start of a chat session the assistant sees the app catalog in
+[app_registry.json](app_registry.json) and selects one app; that app's tools stay
+available on follow-up turns until the user switches apps. Requests that clearly
+need multiple apps should be handled separately.
+
+1. **Apple Notes** — CRUD.
+2. **Obsidian vault** — create, read, exact-passage edit, search, list, show, and
+   confirmed deletion. Vault at `memory/obsidian/personal`; paths are relative to
+   it. Edits replace an exact passage that must occur once; folder deletion is
+   recursive and needs confirmation; the vault root and hidden config are
+   protected.
+3. **Calendar** — events go to the system-default calendar via Calendar.app;
+   reminders are native Calendar alerts. Daily progress logs live in
+   `memory/daily_progress.json`; date-range summaries combine those logs with
+   events from Calendar.app.
+4. **Browser** — Brave Search (up to five results) and the YouTube Data API for
+   metadata-based recommendations. Set `BRAVE_SEARCH_API_KEY` and
+   `YOUTUBE_API_KEY` in the daemon's environment to enable them;
+   `GOOGLE_SAFE_BROWSING_API_KEY` checks URLs against Google's malware and
+   social-engineering lists (without it, page reads and Safari opens report that
+   reputation was not checked). Pages are fetched as bounded HTML text only;
+   non-HTML downloads, local/private URLs, and unsafe URLs are blocked. Safari
+   opening uses `osascript` and may need permission to control Safari.
+5. **MCP servers** — the assistant can connect to external MCP servers defined in
+   [mcp_servers.json](mcp_servers.json) (transport, command/args, optional env
+   vars like `GITHUB_TOKEN`). On first tool call the client lazily spawns the
+   server, does the MCP handshake, and caches the connection; servers are
+   terminated when the harness exits. Currently configured: **opencollab-mcp**
+   (GitHub issues, PRs, code search via stdio).
+
+**Memory** is available in every turn. At the start of each session,
+`memory/personSummary.txt` is included in the system prompt; other indexed
+memories can be retrieved on demand. Files and folders can be deleted with
+explicit confirmation; deletions are confined to the memory folder and remove
+matching index entries. The memory root and its reserved root files cannot be
+deleted. See [memory/README.md](memory/README.md).
+
+The assistant interprets relative dates/times using the server's configured local
+timezone; calendar default dates and memory/audit timestamps use that same
+timezone, and stored timestamps include their UTC offset.
+
+During voice replies, press **Command+L** to stop narration and continue
+listening. macOS may require Accessibility permission for the app to detect the
+key.
+
+## Data and logs
+
+The daemon and CLI share the same paths (both resolve relative to the project
+root, so they are CWD-independent):
+
+| Data | Path |
+|---|---|
+| Memory | `memory/` |
+| Logs | `logs/` |
+| Daemon stdout/stderr | `~/Library/Logs/PersonalAssistant/daemon.log`, `daemon.err.log` |
+| WhisperKit model | `~/Library/Application Support/PersonalAssistant/WhisperKit` |
+
+Memory and app tool calls are audited locally under `logs/`. Each memory/app log
+records tool inputs (string arguments capped at 100 characters) and tool
+results; user and assistant chat messages are not logged. Because tool results
+and non-text arguments may contain personal data, treat these local logs as
+sensitive. Logs rotate at 10 MiB and retain five backups. See
+[memory/README.md](memory/README.md).
+
+## Uninstall
+
+```sh
+stop
+rm -f ~/.config/personal-assistant/config.json   # delete the token (optional)
+```
+
+The app can be removed by deleting `Assistant.app` from Applications.

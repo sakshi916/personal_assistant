@@ -1,9 +1,6 @@
 import json
-import socket
-import tempfile
 import threading
 import unittest
-from pathlib import Path
 from http.client import HTTPConnection
 from unittest.mock import patch
 
@@ -140,37 +137,6 @@ class AssistantAPITests(unittest.TestCase):
             "POST", "/sessions/missing/messages", {"text": " "}, token=self.token
         )
         self.assertEqual(status, 400)
-
-    def test_unix_socket_bridge_requires_no_bearer_token(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            socket_path = Path(temporary_directory) / "assistant.sock"
-            server = assistant_api._AssistantUnixServer(str(socket_path), "")
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                connection.connect(str(socket_path))
-                connection.sendall(
-                    b"GET /health HTTP/1.1\r\n"
-                    b"Host: 127.0.0.1\r\n"
-                    b"Connection: close\r\n"
-                    b"Content-Length: 0\r\n\r\n"
-                )
-                response = bytearray()
-                while True:
-                    chunk = connection.recv(4096)
-                    if not chunk:
-                        break
-                    response.extend(chunk)
-                connection.close()
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-
-        headers, body = bytes(response).split(b"\r\n\r\n", 1)
-        self.assertIn(b"200 OK", headers)
-        self.assertEqual(json.loads(body), {"status": "ok"})
 
 
 if __name__ == "__main__":

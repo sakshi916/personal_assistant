@@ -91,28 +91,16 @@ private struct PaddedTextEditor: NSViewRepresentable {
     }
 }
 
-// MARK: - App Delegate
-
-final class AssistantAppDelegate: NSObject, NSApplicationDelegate {
-    var stopAssistant: (() -> Void)?
-
-    func applicationWillTerminate(_ notification: Notification) {
-        stopAssistant?()
-    }
-}
-
 // MARK: - App Entry Point
 
 @main
 struct PersonalAssistantApp: App {
-    @NSApplicationDelegateAdaptor(AssistantAppDelegate.self) private var appDelegate
     @StateObject private var model = AssistantModel()
 
     var body: some Scene {
-        WindowGroup("Personal Assistant", id: "chat") {
+        WindowGroup("Assistant", id: "chat") {
             ChatWindow(model: model)
                 .task { await model.start() }
-                .onAppear { appDelegate.stopAssistant = { model.stop() } }
         }
         .defaultSize(width: 520, height: 680)
         .windowResizability(.contentSize)
@@ -180,7 +168,11 @@ struct ChatWindow: View {
                 }
             }
             Divider()
-            composer
+            if model.connectionState == .disconnected {
+                disconnectedBanner
+            } else {
+                composer
+            }
         }
         .frame(minWidth: 420, minHeight: 520)
         .alert("Assistant", isPresented: errorPresented) {
@@ -200,11 +192,6 @@ struct ChatWindow: View {
                 Text(model.status)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if let warning = model.startupWarning {
-                    Text(warning)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
             }
             Spacer()
             Button {
@@ -217,6 +204,30 @@ struct ChatWindow: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+    }
+
+    private var disconnectedBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "wifi.slash")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Disconnected")
+                    .font(.caption.weight(.semibold))
+                Text("The assistant server is not reachable.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Reconnect") {
+                Task { await model.reconnect() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
     private var composer: some View {

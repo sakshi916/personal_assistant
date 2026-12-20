@@ -12,50 +12,63 @@ struct ChatMessage: Identifiable {
     let text: String
 }
 
+enum ConnectionState {
+    case connecting
+    case connected
+    case disconnected
+}
+
 @MainActor
 final class AssistantModel: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
-    @Published private(set) var status = "Starting assistant…"
-    @Published private(set) var isReady = false
+    @Published private(set) var status = "Connecting…"
+    @Published private(set) var connectionState: ConnectionState = .connecting
     @Published private(set) var isThinking = false
     @Published var errorMessage: String?
-    @Published private(set) var startupWarning: String?
+
+    var isReady: Bool { connectionState == .connected }
 
     private let backend = AssistantBackend()
     private var sessionID: String?
+    private var healthMonitorTask: Task<Void, Never>?
 
     func start() async {
-        do {
-            try await OllamaLauncher.openApplication()
-        } catch {
-            startupWarning = "Could not open Ollama automatically: \(error.localizedDescription)"
-        }
+        connectionState = .connecting
+        status = "Connecting…"
         do {
             try await backend.start()
             try await createSession()
-            isReady = true
-            status = startupWarning == nil ? "Ready" : "Ready · Ollama not opened"
+            connectionState = .connected
+            status = "Ready"
+            errorMessage = nil
+            startHealthMonitor()
         } catch {
-            isReady = false
-            status = "Assistant unavailable"
+            connectionState = .disconnected
+            status = "Disconnected"
             errorMessage = error.localizedDescription
         }
     }
 
-    func stop() {
-        backend.stop()
+    func reconnect() async {
+        await start()
     }
 
     func newChat() async {
+        if connectionState == .disconnected {
+            await reconnect()
+            return
+        }
         messages = []
-        isReady = false
         status = "Starting a new chat…"
         do {
             try await createSession()
-            isReady = true
             status = "Ready"
         } catch {
-            status = "Assistant unavailable"
+            if case BackendError.connectionLost = error {
+                connectionState = .disconnected
+                status = "Disconnected"
+                stopHealthMonitor()
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -72,6 +85,11 @@ final class AssistantModel: ObservableObject {
             messages.append(ChatMessage(role: .assistant, text: answer))
             return answer
         } catch {
+            if case BackendError.connectionLost = error {
+                connectionState = .disconnected
+                status = "Disconnected"
+                stopHealthMonitor()
+            }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -79,5 +97,30 @@ final class AssistantModel: ObservableObject {
 
     private func createSession() async throws {
         sessionID = try await backend.createSession()
+    }
+
+    // MARK: - Health Monitor
+
+    private func startHealthMonitor() {
+        healthMonitorTask?.cancel()
+        healthMonitorTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                if Task.isCancelled { break }
+                do {
+                    _ = try await backend.healthCheck()
+                } catch {
+                    connectionState = .disconnected
+                    status = "Disconnected"
+                    healthMonitorTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopHealthMonitor() {
+        healthMonitorTask?.cancel()
+        healthMonitorTask = nil
     }
 }

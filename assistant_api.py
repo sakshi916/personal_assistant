@@ -7,9 +7,6 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import shutil
-import socketserver
-import sys
 import threading
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,43 +14,10 @@ import uuid
 
 import app_tools
 import assistant
-import audit_log
-import memory_tools
-
-from apps import calendar_tools, text_editor_tools
 
 MAX_REQUEST_BYTES = 64 * 1024
 DEFAULT_PORT = 8765
 
-
-def _configure_user_data() -> None:
-    data_directory = os.environ.get("PERSONAL_ASSISTANT_DATA_DIR")
-    if not data_directory:
-        return
-
-    data_root = os.path.abspath(data_directory)
-    memory_root = os.path.join(data_root, "memory")
-    if not os.path.exists(memory_root):
-        bundled_memory = os.path.join(
-            getattr(sys, "_MEIPASS", os.path.dirname(__file__)), "memory"
-        )
-        if os.path.isdir(bundled_memory):
-            shutil.copytree(bundled_memory, memory_root)
-        else:
-            os.makedirs(memory_root)
-
-    memory_tools.MEMORY_ROOT = Path(memory_root)
-    calendar_tools.MEMORY_ROOT = Path(memory_root)
-    calendar_tools.PROGRESS_PATH = calendar_tools.MEMORY_ROOT / "daily_progress.json"
-    text_editor_tools.VAULT_ROOT = (
-        calendar_tools.MEMORY_ROOT / "obsidian" / "personal"
-    )
-    audit_log.LOG_ROOT = Path(
-        os.environ.get(
-            "PERSONAL_ASSISTANT_LOG_DIR",
-            Path.home() / "Library" / "Logs" / "PersonalAssistant",
-        )
-    )
 
 
 class _Session:
@@ -77,12 +41,6 @@ class _AssistantServerState:
 
 class _AssistantHTTPServer(_AssistantServerState, ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], token: str) -> None:
-        self._initialize_state(token)
-        super().__init__(address, _AssistantRequestHandler)
-
-
-class _AssistantUnixServer(_AssistantServerState, socketserver.ThreadingUnixStreamServer):
-    def __init__(self, address: str, token: str) -> None:
         self._initialize_state(token)
         super().__init__(address, _AssistantRequestHandler)
 
@@ -136,8 +94,6 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") or self.headers.get("Access-Control-Request-Method"):
             self._send_json(403, {"error": "Cross-origin requests are not allowed"})
             return False
-        if isinstance(self.server, _AssistantUnixServer):
-            return True
         supplied = self.headers.get("Authorization", "")
         expected = f"Bearer {self.server.token}"
         if not hmac.compare_digest(supplied, expected):
@@ -152,10 +108,7 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             return False
         return (
-            (
-                isinstance(self.server, _AssistantUnixServer)
-                or self.client_address[0] == "127.0.0.1"
-            )
+            self.client_address[0] == "127.0.0.1"
             and hostname in {"127.0.0.1", "localhost"}
         )
 
@@ -227,46 +180,83 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, format: str, *args: Any) -> None:
-        if isinstance(self.server, _AssistantUnixServer):
-            print(f"assistant-api: {format % args}", file=sys.stderr)
-            return
         super().log_message(format, *args)
 
 
-def main() -> None:
+CONFIG_DIR = Path.home() / ".config" / "personal-assistant"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+
+def _read_config_file() -> dict[str, Any] | None:
+    """Read ~/.config/personal-assistant/config.json, or None if absent/invalid.
+
+    This file is the single source of truth for host/port/token: the app reads
+    it to discover how to reach the daemon, so the daemon must read the same
+    file to avoid the two drifting apart (which would surface as 401s).
+    """
+    if not CONFIG_FILE.exists():
+        return None
     try:
-        port = int(os.environ.get("PERSONAL_ASSISTANT_API_PORT", str(DEFAULT_PORT)))
-    except ValueError as error:
-        raise SystemExit("PERSONAL_ASSISTANT_API_PORT must be an integer") from error
-    if not 1 <= port <= 65535:
+        data = json.loads(CONFIG_FILE.read_text())
+    except (ValueError, OSError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_config_file(port: int, token: str) -> None:
+    """Ensure ~/.config/personal-assistant/config.json exists (mode 0600).
+
+    The app reads this file to discover host/port/token. The install script
+    writes it first, but the daemon also ensures it exists as a fallback.
+    """
+    if CONFIG_FILE.exists():
+        return
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"host": "127.0.0.1", "port": port, "token": token},
+        indent=2,
+    )
+    CONFIG_FILE.write_text(payload)
+    CONFIG_FILE.chmod(0o600)
+    print(f"Wrote config: {CONFIG_FILE}", flush=True)
+
+
+def main() -> None:
+    config = _read_config_file()
+
+    # Port: env override wins, else the config file, else the default.
+    if "PERSONAL_ASSISTANT_API_PORT" in os.environ:
+        try:
+            port = int(os.environ["PERSONAL_ASSISTANT_API_PORT"])
+        except ValueError as error:
+            raise SystemExit("PERSONAL_ASSISTANT_API_PORT must be an integer") from error
+    else:
+        port = config.get("port", DEFAULT_PORT) if config else DEFAULT_PORT
+    if not isinstance(port, int) or not 1 <= port <= 65535:
         raise SystemExit("PERSONAL_ASSISTANT_API_PORT must be between 1 and 65535")
 
-    _configure_user_data()
-    socket_path = os.environ.get("PERSONAL_ASSISTANT_API_SOCKET")
-    if socket_path:
-        socket_file = Path(socket_path)
-        socket_file.parent.mkdir(parents=True, exist_ok=True)
-        socket_file.unlink(missing_ok=True)
-        server = _AssistantUnixServer(str(socket_file), "")
-        socket_file.chmod(0o600)
-        print(f"Assistant API listening on Unix socket {socket_file}", flush=True)
-    else:
+    # Token: the config file is the source of truth (the app reads it too), so
+    # the daemon and app can never disagree. Env is only a fallback when the
+    # file is absent, in which case we write the file to keep them in sync.
+    token = ""
+    if config and isinstance(config.get("token"), str):
+        token = config["token"]
+    if not token:
         token = os.environ.get("PERSONAL_ASSISTANT_API_TOKEN", "")
-        if len(token) < 32:
-            raise SystemExit(
-                "PERSONAL_ASSISTANT_API_TOKEN must contain at least 32 characters"
-            )
-        server = _AssistantHTTPServer(("127.0.0.1", port), token)
-        socket_file = None
-        print(f"Assistant API listening on http://127.0.0.1:{port}", flush=True)
+    if len(token) < 32:
+        raise SystemExit(
+            "No token found in config file or PERSONAL_ASSISTANT_API_TOKEN "
+            "(must contain at least 32 characters)"
+        )
+    _write_config_file(port, token)
+    server = _AssistantHTTPServer(("127.0.0.1", port), token)
+    print(f"Assistant API listening on http://127.0.0.1:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-        if socket_file is not None:
-            socket_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

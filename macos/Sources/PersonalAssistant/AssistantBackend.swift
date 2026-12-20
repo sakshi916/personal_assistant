@@ -1,5 +1,3 @@
-import AppKit
-import Darwin
 import Foundation
 
 struct SessionResponse: Decodable {
@@ -14,100 +12,47 @@ struct ErrorResponse: Decodable {
     let error: String
 }
 
+/// A thin HTTP client for the assistant daemon.
+///
+/// The app is a pure UI: it knows nothing about Ollama, memory paths, MCP
+/// servers, or subprocesses. It only talks to the daemon over HTTP. The
+/// daemon (a long-running process) owns all of that.
 @MainActor
 final class AssistantBackend {
-    private var backendApplication: NSRunningApplication?
-    private var isStarting = false
-    private let appSupport = FileManager.default.urls(
-        for: .applicationSupportDirectory,
-        in: .userDomainMask
-    )[0].appendingPathComponent("PersonalAssistant", isDirectory: true)
+    private let session: URLSession
+    private let baseURL: URL
+    private let token: String?
 
-    private var socketURL: URL {
-        appSupport.appendingPathComponent("assistant.sock")
+    init() {
+        let config = BackendConfig.load()
+        baseURL = config.baseURL
+        token = config.token
+
+        let configuration = URLSessionConfiguration.default
+        // Assistant responses can be slow (LLM + MCP tool calls); give them room.
+        configuration.timeoutIntervalForRequest = 120
+        session = URLSession(configuration: configuration)
     }
 
+    // MARK: - Public API
+
+    /// Poll `/health` until the daemon is reachable, or time out.
     func start() async throws {
-        guard !isStarting, backendApplication == nil else {
-            try await waitUntilReady()
-            return
+        for _ in 0..<40 {
+            do {
+                _ = try await healthCheck()
+                return
+            } catch {
+                try await Task.sleep(for: .milliseconds(250))
+            }
         }
-        isStarting = true
-        defer { isStarting = false }
-
-        let environment = ProcessInfo.processInfo.environment
-        let helperURL = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Library/LoginItems/AssistantBackend.app")
-        guard FileManager.default.fileExists(atPath: helperURL.path) else {
-            throw BackendError.message("The bundled assistant backend app is missing.")
-        }
-
-        try FileManager.default.createDirectory(
-            at: appSupport,
-            withIntermediateDirectories: true
+        throw BackendError.message(
+            "The assistant server did not respond. Make sure it is running."
         )
-        let logDirectory = FileManager.default.urls(
-            for: .libraryDirectory,
-            in: .userDomainMask
-        )[0].appendingPathComponent("Logs/PersonalAssistant", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: logDirectory,
-            withIntermediateDirectories: true
-        )
-        try await stopLegacyNetworkHelpers()
-        if (try? await healthCheck()) != nil {
-            return
-        }
-
-        // Allow the user to point the data/memory directory at an external
-        // location (e.g. the in-project `memory/` folder) by setting
-        // PERSONAL_ASSISTANT_DATA_DIR in the launch environment. When unset,
-        // fall back to the app's own Application Support directory.
-        let dataDirectory = environment["PERSONAL_ASSISTANT_DATA_DIR"] ?? appSupport.path
-        let helperEnvironment = environment.merging(
-            [
-                "PERSONAL_ASSISTANT_API_SOCKET": socketURL.path,
-                "PERSONAL_ASSISTANT_DATA_DIR": dataDirectory,
-                "PERSONAL_ASSISTANT_LOG_DIR": logDirectory.path
-            ],
-            uniquingKeysWith: { _, new in new }
-        )
-
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.environment = helperEnvironment
-        do {
-            backendApplication = try await NSWorkspace.shared.openApplication(
-                at: helperURL,
-                configuration: configuration
-            )
-        } catch {
-            let detail = error as NSError
-            let message = "Could not open the bundled assistant helper with Launch Services (\(detail.domain) \(detail.code)): \(detail.localizedDescription)"
-            throw BackendError.message(message)
-        }
-        do {
-            try await waitUntilReady()
-        } catch {
-            stop()
-            throw error
-        }
     }
 
-    func stop() {
-        let semaphore = DispatchSemaphore(value: 0)
-        let socketPath = socketURL.path
-        Task.detached {
-            _ = try? UnixDomainHTTPClient.request(
-                path: "/shutdown",
-                method: "POST",
-                body: Data("{}".utf8),
-                socketPath: socketPath
-            )
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + 2)
-        backendApplication = nil
+    func healthCheck() async throws {
+        _ = try await performRequest(path: "/health", method: "GET")
     }
 
     func createSession() async throws -> String {
@@ -128,51 +73,47 @@ final class AssistantBackend {
         return response.response
     }
 
-    private func waitUntilReady() async throws {
-        for _ in 0..<40 {
-            if backendApplication?.isTerminated == true {
-                throw BackendError.message(
-                    "The assistant backend app quit during startup."
-                )
-            }
-            do {
-                let _: HealthResponse = try await request(
-                    path: "/health",
-                    method: "GET"
-                )
-                return
-            } catch {
-                try await Task.sleep(for: .milliseconds(250))
-            }
-        }
-        stop()
-        throw BackendError.message(
-            "The assistant backend did not respond on its local Unix socket."
-        )
+    func deleteSession(_ sessionID: String) async throws {
+        _ = try await performRequest(path: "/sessions/\(sessionID)", method: "DELETE")
     }
 
-    private func healthCheck() async throws -> HealthResponse {
-        try await request(path: "/health", method: "GET")
-    }
+    // MARK: - Private
 
-    private func stopLegacyNetworkHelpers() async throws {
-        let legacyBundleIdentifiers = [
-            "com.sakshi.personal-assistant.backend",
-            "com.sakshi.personal-assistant.backend.v2",
-            "com.sakshi.personal-assistant.backend.v3"
-        ]
-        let legacyHelpers = legacyBundleIdentifiers.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0)
+    private func performRequest(
+        path: String,
+        method: String,
+        body: Data? = nil
+    ) async throws -> Data {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        for helper in legacyHelpers {
-            helper.terminate()
+        if let body {
+            request.httpBody = body
         }
-        guard !legacyHelpers.isEmpty else { return }
 
-        try await Task.sleep(for: .milliseconds(300))
-        for helper in legacyHelpers where !helper.isTerminated {
-            helper.forceTerminate()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError {
+            if isConnectionError(error) {
+                throw BackendError.connectionLost
+            }
+            throw BackendError.message(error.localizedDescription)
         }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw BackendError.message("The assistant server returned an invalid response.")
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            if let error = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
+                throw BackendError.message(error.error)
+            }
+            throw BackendError.message("The assistant server returned HTTP \(httpResponse.statusCode).")
+        }
+        return data
     }
 
     private func request<Response: Decodable>(
@@ -180,122 +121,19 @@ final class AssistantBackend {
         method: String,
         body: Data? = nil
     ) async throws -> Response {
-        let socketPath = socketURL.path
-        let data = try await Task.detached {
-            try UnixDomainHTTPClient.request(
-                path: path,
-                method: method,
-                body: body,
-                socketPath: socketPath
-            )
-        }.value
+        let data = try await performRequest(path: path, method: method, body: body)
         return try JSONDecoder().decode(Response.self, from: data)
     }
-}
+    // MARK: - Connection detection
 
-private enum UnixDomainHTTPClient {
-    static func request(
-        path: String,
-        method: String,
-        body: Data?,
-        socketPath: String
-    ) throws -> Data {
-        guard socketPath.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
-            throw BackendError.message("The assistant socket path is too long.")
+    private func isConnectionError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .cannotConnectToHost, .networkConnectionLost,
+             .notConnectedToInternet, .timedOut, .dnsLookupFailed:
+            return true
+        default:
+            return false
         }
-
-        let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard descriptor >= 0 else {
-            throw BackendError.message("Could not create the assistant IPC socket.")
-        }
-        defer { Darwin.close(descriptor) }
-
-        var noSignal: Int32 = 1
-        _ = setsockopt(
-            descriptor,
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            &noSignal,
-            socklen_t(MemoryLayout<Int32>.size)
-        )
-
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let socketCapacity = MemoryLayout.size(ofValue: address.sun_path)
-        withUnsafeMutablePointer(to: &address.sun_path) {
-            $0.withMemoryRebound(to: CChar.self, capacity: socketCapacity) {
-                _ = strlcpy($0, socketPath, socketCapacity)
-            }
-        }
-        let connectResult = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(
-                    descriptor,
-                    $0,
-                    socklen_t(MemoryLayout<sockaddr_un>.size)
-                )
-            }
-        }
-        guard connectResult == 0 else {
-            throw BackendError.message(
-                "Could not connect to the assistant helper. Check that it is running."
-            )
-        }
-
-        let body = body ?? Data()
-        var request = Data(
-            "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: \(body.count)\r\n".utf8
-        )
-        if !body.isEmpty {
-            request.append(Data("Content-Type: application/json\r\n".utf8))
-        }
-        request.append(Data("\r\n".utf8))
-        request.append(body)
-
-        try request.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress else { return }
-            var sent = 0
-            while sent < bytes.count {
-                let result = Darwin.write(
-                    descriptor,
-                    baseAddress.advanced(by: sent),
-                    bytes.count - sent
-                )
-                guard result > 0 else {
-                    throw BackendError.message("Could not send a request to the assistant helper.")
-                }
-                sent += result
-            }
-        }
-
-        var response = Data()
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = Darwin.read(descriptor, &buffer, buffer.count)
-            if count == 0 { break }
-            guard count > 0 else {
-                throw BackendError.message("Could not read the assistant helper response.")
-            }
-            response.append(contentsOf: buffer.prefix(count))
-        }
-
-        guard let separator = response.range(of: Data("\r\n\r\n".utf8)),
-              let header = String(data: response[..<separator.lowerBound], encoding: .utf8),
-              let statusLine = header.components(separatedBy: "\r\n").first,
-              let statusPart = statusLine.split(separator: " ").dropFirst().first,
-              let status = Int(statusPart)
-        else {
-            throw BackendError.message("The assistant helper returned an invalid response.")
-        }
-
-        let payload = response[separator.upperBound...]
-        guard (200..<300).contains(status) else {
-            if let error = try? JSONDecoder().decode(ErrorResponse.self, from: payload) {
-                throw BackendError.message(error.error)
-            }
-            throw BackendError.message("The assistant helper returned HTTP \(status).")
-        }
-        return Data(payload)
     }
 }
 
@@ -303,17 +141,16 @@ private struct UserMessageRequest: Encodable {
     let text: String
 }
 
-private struct HealthResponse: Decodable {
-    let status: String
-}
-
 enum BackendError: LocalizedError {
     case message(String)
+    case connectionLost
 
     var errorDescription: String? {
         switch self {
         case .message(let message):
             return message
+        case .connectionLost:
+            return "Lost connection to the assistant server."
         }
     }
 }
