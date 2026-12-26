@@ -4,8 +4,14 @@ struct SessionResponse: Decodable {
     let session_id: String
 }
 
-struct MessageResponse: Decodable {
-    let response: String
+struct JobAcceptedResponse: Decodable {
+    let job_id: String
+}
+
+struct JobStatusResponse: Decodable {
+    let status: String
+    let result: String?
+    let error: String?
 }
 
 struct ErrorResponse: Decodable {
@@ -29,8 +35,9 @@ final class AssistantBackend {
         token = config.token
 
         let configuration = URLSessionConfiguration.default
-        // Assistant responses can be slow (LLM + MCP tool calls); give them room.
-        configuration.timeoutIntervalForRequest = 120
+        // Individual requests are fast (job submit + poll). The long work
+        // happens server-side in a background thread.
+        configuration.timeoutIntervalForRequest = 30
         session = URLSession(configuration: configuration)
     }
 
@@ -64,13 +71,32 @@ final class AssistantBackend {
         return response.session_id
     }
 
-    func send(_ text: String, sessionID: String) async throws -> String {
-        let response: MessageResponse = try await request(
+    /// Submit a message as a background job. Returns the job ID immediately.
+    func submitJob(_ text: String, sessionID: String) async throws -> String {
+        let accepted: JobAcceptedResponse = try await request(
             path: "/sessions/\(sessionID)/messages",
             method: "POST",
             body: try JSONEncoder().encode(UserMessageRequest(text: text))
         )
-        return response.response
+        return accepted.job_id
+    }
+
+    /// Poll a job until it finishes. Throws on terminal error or connection loss.
+    func pollJob(_ jobID: String) async throws -> String {
+        while true {
+            let status: JobStatusResponse = try await request(
+                path: "/jobs/\(jobID)",
+                method: "GET"
+            )
+            switch status.status {
+            case "done":
+                return status.result ?? ""
+            case "error":
+                throw BackendError.message(status.error ?? "Unknown error")
+            default:
+                try await Task.sleep(for: .seconds(10))
+            }
+        }
     }
 
     func deleteSession(_ sessionID: String) async throws {
@@ -94,26 +120,34 @@ final class AssistantBackend {
             request.httpBody = body
         }
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as URLError {
-            if isConnectionError(error) {
+        // Retry transient connection errors up to 3 times before giving up.
+        // The daemon may briefly drop a keep-alive socket between requests.
+        let maxAttempts = 3
+        for attempt in 1...maxAttempts {
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    throw BackendError.message("The assistant server returned an invalid response.")
+                }
+                guard (200..<300).contains(httpResponse.statusCode) else {
+                    if let error = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
+                        throw BackendError.message(error.error)
+                    }
+                    throw BackendError.message("The assistant server returned HTTP \(httpResponse.statusCode).")
+                }
+                return data
+            } catch let error as URLError where isConnectionError(error) && attempt < maxAttempts {
+                try? await Task.sleep(for: .milliseconds(500))
+                continue
+            } catch let error as URLError where isConnectionError(error) {
                 throw BackendError.connectionLost
+            } catch {
+                throw error
             }
-            throw BackendError.message(error.localizedDescription)
         }
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw BackendError.message("The assistant server returned an invalid response.")
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            if let error = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
-                throw BackendError.message(error.error)
-            }
-            throw BackendError.message("The assistant server returned HTTP \(httpResponse.statusCode).")
-        }
-        return data
+        throw BackendError.connectionLost
     }
 
     private func request<Response: Decodable>(

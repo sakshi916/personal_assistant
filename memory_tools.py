@@ -15,7 +15,7 @@ from typing import Any, Callable
 import audit_log
 import server_time
 
-MEMORY_ROOT = Path(__file__).resolve().parent / "memory"
+from paths import MEMORY_ROOT
 INDEX_NAME = "memory_index.json"
 PERSON_SUMMARY_NAME = "personSummary.txt"
 MAX_HISTORY_MESSAGES = 20

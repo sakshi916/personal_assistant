@@ -10,11 +10,12 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+from paths import LOG_ROOT
 from uuid import uuid4
 
 import server_time
 
-LOG_ROOT = Path(__file__).resolve().parent / "logs"
 MAX_LOG_BYTES = 10 * 1024 * 1024
 BACKUP_COUNT = 5
 MAX_RECORD_BYTES = 9 * 1024 * 1024

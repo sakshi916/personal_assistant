@@ -29,6 +29,18 @@ class _Session:
         self.lock = threading.Lock()
 
 
+class _Job:
+    """In-memory job record for async message processing."""
+
+    __slots__ = ("status", "result", "error", "created_at")
+
+    def __init__(self) -> None:
+        self.status: str = "running"
+        self.result: str | None = None
+        self.error: str | None = None
+        self.created_at: float = 0.0
+
+
 class _AssistantServerState:
     daemon_threads = True
     allow_reuse_address = True
@@ -37,6 +49,27 @@ class _AssistantServerState:
         self.token = token
         self.sessions: dict[str, _Session] = {}
         self.sessions_lock = threading.Lock()
+        self.jobs: dict[str, _Job] = {}
+        self.jobs_lock = threading.Lock()
+        self._start_job_cleanup()
+
+    def _start_job_cleanup(self) -> None:
+        """Periodically remove finished jobs older than 30 minutes."""
+        def _cleanup() -> None:
+            while True:
+                import time
+                time.sleep(60)
+                cutoff = time.time() - 1800  # 30 min TTL
+                with self.jobs_lock:
+                    stale = [
+                        jid for jid, job in self.jobs.items()
+                        if job.status != "running" and job.created_at < cutoff
+                    ]
+                    for jid in stale:
+                        del self.jobs[jid]
+
+        t = threading.Thread(target=_cleanup, daemon=True)
+        t.start()
 
 
 class _AssistantHTTPServer(_AssistantServerState, ThreadingHTTPServer):
@@ -52,10 +85,16 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._authorized():
             return
-        if self.path != "/health":
-            self._send_json(404, {"error": "Not found"})
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok"})
             return
-        self._send_json(200, {"status": "ok"})
+        # GET /jobs/{job_id}
+        prefix = "/jobs/"
+        if self.path.startswith(prefix):
+            job_id = self.path[len(prefix):]
+            self._get_job(job_id)
+            return
+        self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:
         if not self._authorized():
@@ -155,29 +194,71 @@ class _AssistantRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Session not found"})
             return
 
-        with session.lock:
-            history_length = len(session.history)
-            session.history.append({"role": "user", "content": text})
-            try:
-                answer = assistant.run_assistant(
-                    session.history, tool_context=session.tool_context
-                )
-            except Exception as error:
-                del session.history[history_length:]
-                self._send_json(502, {"error": f"Assistant request failed: {error}"})
-                return
-        self._send_json(200, {"response": answer})
+        # Create a job and process in the background.
+        import time
+        job_id = str(uuid.uuid4())
+        job = _Job()
+        job.created_at = time.time()
+        with self.server.jobs_lock:
+            self.server.jobs[job_id] = job
+
+        # Return immediately so the client can poll.
+        self._send_json(202, {"job_id": job_id})
+
+        # Run the assistant in a background thread.
+        def _process() -> None:
+            with session.lock:
+                history_length = len(session.history)
+                session.history.append({"role": "user", "content": text})
+                try:
+                    answer = assistant.run_assistant(
+                        session.history, tool_context=session.tool_context
+                    )
+                    job.status = "done"
+                    job.result = answer
+                except Exception as error:
+                    del session.history[history_length:]
+                    job.status = "error"
+                    job.error = f"Assistant request failed: {error}"
+
+        threading.Thread(target=_process, daemon=True).start()
+
+    def _get_job(self, job_id: str) -> None:
+        with self.server.jobs_lock:
+            job = self.server.jobs.get(job_id)
+        if job is None:
+            self._send_json(404, {"error": "Job not found"})
+            return
+        payload: dict[str, Any] = {"status": job.status}
+        if job.status == "done":
+            payload["result"] = job.result
+        elif job.status == "error":
+            payload["error"] = job.error
+        self._send_json(200, payload)
 
     def _send_json(self, status: int, value: dict[str, Any]) -> None:
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
-        if status >= 400:
+        # Always close the connection after each response. This avoids
+        # keep-alive races where the client's URLSession closes the
+        # socket while the server thread is still waiting for the next
+        # request on the same connection.
+        self.close_connection = True
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(payload)
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
         super().log_message(format, *args)

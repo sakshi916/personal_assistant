@@ -1,0 +1,12 @@
+__pycache__/
+.python-version
+uv.lock
+pyproject.toml
+memory/
+logs/
+important_notes.txt
+/dist/
+macos/.build/
+.env
+Issues.txt
+.DS_Store

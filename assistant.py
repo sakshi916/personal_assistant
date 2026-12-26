@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 import sys
 from typing import Any, Callable
 
@@ -14,11 +13,12 @@ import audit_log
 import memory_tools
 import server_time
 
+from paths import SYSTEM_PROMPT_PATH
+
 #MODEL = "gemma4:latest"
 MODEL = "qwen3.8:27b-mlx"
 #MODEL = "gemma4:31b-mlx"
 #MODEL = "gemma4:26b-mlx"
-SYSTEM_PROMPT_PATH = Path(__file__).resolve().parent / "SystemPrompt.txt"
 BASE_SYSTEM_PROMPT = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
 _DATETIME_CONTEXT_PREFIX = "Current server-local date and time:"
 MAX_HISTORY_MESSAGES = 30

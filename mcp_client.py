@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from paths import ENV_PATH, MCP_CONFIG_PATH
+
 
 
 # --------------------------------------------------------------------------- #
@@ -44,9 +46,6 @@ class ServerSpec:
 # Config loading
 # --------------------------------------------------------------------------- #
 
-CONFIG_PATH = Path(__file__).resolve().parent / "mcp_servers.json"
-
-
 def _expand_env(value: str) -> str:
     """Expand ``${VAR}`` references in a string from the process environment."""
     return os.path.expandvars(value)
@@ -58,7 +57,7 @@ def _load_dotenv() -> None:
     Reads KEY=VALUE lines from .env in the project root and sets them
     in os.environ (without overwriting existing vars).
     """
-    env_path = Path(__file__).resolve().parent / ".env"
+    env_path = ENV_PATH
     if not env_path.exists():
         return
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -71,7 +70,7 @@ def _load_dotenv() -> None:
         os.environ.setdefault(key, value)
 
 
-def load_specs(config_path: Path = CONFIG_PATH) -> dict[str, ServerSpec]:
+def load_specs(config_path: Path = MCP_CONFIG_PATH) -> dict[str, ServerSpec]:
     """Load and parse all server specs from the JSON config file."""
     _load_dotenv()
     raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -222,7 +221,7 @@ class MCPClientPool:
     every client and stops the loop.
     """
 
-    def __init__(self, config_path: Path = CONFIG_PATH) -> None:
+    def __init__(self, config_path: Path = MCP_CONFIG_PATH) -> None:
         self._specs = load_specs(config_path)
         self._clients: dict[str, MCPClient] = {}
         self._loop: asyncio.AbstractEventLoop | None = None

@@ -63,8 +63,8 @@ uv sync
 open "dist/Assistant.dmg"   # drag Assistant.app onto Applications
 
 # 3. Add the start/stop aliases to ~/.zshrc, then `source ~/.zshrc`:
-alias start='/Users/sakshilunawat/personal_assistant/daemon/start.sh'
-alias stop='/Users/sakshilunawat/personal_assistant/daemon/stop.sh'
+alias start='~/personal_assistant/daemon/start.sh'
+alias stop='~/personal_assistant/daemon/stop.sh'
 chmod +x daemon/start.sh daemon/stop.sh
 ```
 

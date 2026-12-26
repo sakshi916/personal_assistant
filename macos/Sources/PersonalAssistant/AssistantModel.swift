@@ -30,6 +30,7 @@ final class AssistantModel: ObservableObject {
 
     private let backend = AssistantBackend()
     private var sessionID: String?
+    private var pendingJobID: String?
     private var healthMonitorTask: Task<Void, Never>?
 
     func start() async {
@@ -51,9 +52,14 @@ final class AssistantModel: ObservableObject {
 
     func reconnect() async {
         await start()
+        // If a job was in-flight when the connection dropped, resume polling it.
+        if let jobID = pendingJobID {
+            await resumeJob(jobID)
+        }
     }
 
     func newChat() async {
+        pendingJobID = nil
         if connectionState == .disconnected {
             await reconnect()
             return
@@ -77,15 +83,48 @@ final class AssistantModel: ObservableObject {
     func send(_ text: String) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let sessionID else { return nil }
+
+        // If a previous job is still pending (e.g. after a reconnect), resume
+        // polling it instead of submitting a duplicate.
+        if let jobID = pendingJobID {
+            return await resumeJob(jobID)
+        }
+
         messages.append(ChatMessage(role: .user, text: trimmed))
         isThinking = true
         defer { isThinking = false }
+
         do {
-            let answer = try await backend.send(trimmed, sessionID: sessionID)
+            let jobID = try await backend.submitJob(trimmed, sessionID: sessionID)
+            pendingJobID = jobID
+            let answer = try await backend.pollJob(jobID)
+            pendingJobID = nil
             messages.append(ChatMessage(role: .assistant, text: answer))
             return answer
         } catch {
             if case BackendError.connectionLost = error {
+                // Keep pendingJobID so reconnect() can resume polling.
+                connectionState = .disconnected
+                status = "Disconnected"
+                stopHealthMonitor()
+            }
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Resume polling a job that was in-flight when the connection dropped.
+    private func resumeJob(_ jobID: String) async -> String? {
+        isThinking = true
+        defer { isThinking = false }
+        do {
+            let answer = try await backend.pollJob(jobID)
+            pendingJobID = nil
+            messages.append(ChatMessage(role: .assistant, text: answer))
+            return answer
+        } catch {
+            if case BackendError.connectionLost = error {
+                // Still disconnected — keep the job ID for the next retry.
                 connectionState = .disconnected
                 status = "Disconnected"
                 stopHealthMonitor()
@@ -105,7 +144,7 @@ final class AssistantModel: ObservableObject {
         healthMonitorTask?.cancel()
         healthMonitorTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(30))
                 if Task.isCancelled { break }
                 do {
                     _ = try await backend.healthCheck()

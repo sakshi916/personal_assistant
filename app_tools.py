@@ -6,12 +6,11 @@ import importlib
 import json
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
 
 import audit_log
 
-APP_CATALOG_PATH = Path(__file__).resolve().parent / "app_registry.json"
+from paths import APP_CATALOG_PATH
 
 _catalog_data = json.loads(APP_CATALOG_PATH.read_text(encoding="utf-8"))
 if (

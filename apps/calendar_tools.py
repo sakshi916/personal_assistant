@@ -8,9 +8,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from paths import MEMORY_ROOT
+
 import server_time
 
-MEMORY_ROOT = Path(__file__).resolve().parent.parent / "memory"
 PROGRESS_PATH = MEMORY_ROOT / "daily_progress.json"
 CALENDAR_SCRIPT_PATH = Path(__file__).with_name("calendar.applescript")
 

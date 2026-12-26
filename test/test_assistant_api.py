@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from unittest.mock import patch
@@ -76,22 +77,32 @@ class AssistantAPITests(unittest.TestCase):
                 history.append({"role": "assistant", "content": "Hello."}) or "Hello."
             ),
         ) as run_assistant:
-            status, first_response = self._request(
+            # First message — submit job, then poll.
+            status, first_accepted = self._request(
                 "POST",
                 f"/sessions/{session_id}/messages",
                 {"text": "Hi"},
                 token=self.token,
             )
-            status, second_response = self._request(
+            self.assertEqual(status, 202)
+            first_job_id = first_accepted["job_id"]
+            first_response = self._poll_job(first_job_id)
+
+            # Second message.
+            status, second_accepted = self._request(
                 "POST",
                 f"/sessions/{session_id}/messages",
                 {"text": "Another turn"},
                 token=self.token,
             )
+            self.assertEqual(status, 202)
+            second_job_id = second_accepted["job_id"]
+            second_response = self._poll_job(second_job_id)
 
-        self.assertEqual(status, 200)
-        self.assertEqual(first_response, {"response": "Hello."})
-        self.assertEqual(second_response, {"response": "Hello."})
+        self.assertEqual(first_response["status"], "done")
+        self.assertEqual(first_response["result"], "Hello.")
+        self.assertEqual(second_response["status"], "done")
+        self.assertEqual(second_response["result"], "Hello.")
         history = run_assistant.call_args.args[0]
         context = run_assistant.call_args.kwargs["tool_context"]
         self.assertEqual(history[0]["content"], "system")
@@ -113,19 +124,41 @@ class AssistantAPITests(unittest.TestCase):
         with patch.object(
             assistant_api.assistant, "run_assistant", side_effect=fail_after_mutating
         ):
-            status, response = self._request(
+            status, accepted = self._request(
                 "POST",
                 f"/sessions/{session_id}/messages",
                 {"text": "Hi"},
                 token=self.token,
             )
+            self.assertEqual(status, 202)
+            job_id = accepted["job_id"]
+            response = self._poll_job(job_id)
 
-        self.assertEqual(status, 502)
+        self.assertEqual(response["status"], "error")
         self.assertIn("model unavailable", response["error"])
         self.assertEqual(
             self.server.sessions[session_id].history,
             [{"role": "system", "content": "system"}],
         )
+
+    def _poll_job(
+        self,
+        job_id: str,
+        *,
+        token: str | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, object]:
+        """Poll GET /jobs/{job_id} until it reaches a terminal status."""
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, payload = self._request(
+                "GET", f"/jobs/{job_id}", token=token or self.token
+            )
+            if status == 200 and payload.get("status") in ("done", "error"):
+                return payload
+            time.sleep(0.05)
+        raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
 
     def test_rejects_invalid_message_and_unknown_session(self) -> None:
         status, _ = self._request(

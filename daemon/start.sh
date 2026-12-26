@@ -56,7 +56,7 @@ rm -f "$PID_FILE"
 
 # ── 4. Launch in the background ───────────────────────────────────────────
 mkdir -p "$LOG_DIR"
-nohup "$PYTHON" "$ASSISTANT_API" >"$LOG_FILE" 2>&1 &
+nohup "$PYTHON" "$ASSISTANT_API" >>"$LOG_FILE" 2>&1 &
 NEW_PID=$!
 echo "$NEW_PID" > "$PID_FILE"
 
